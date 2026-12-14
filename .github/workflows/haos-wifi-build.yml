@@ -1,0 +1,58 @@
+name: Build HAOS 18.4 WiFi modules
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    steps:
+      - name: Fetch official HAOS 18.4 sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch 18.4 https://github.com/home-assistant/operating-system.git haos
+          cd haos
+          git submodule update --init
+          grep -Fx 'BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="6.18.58"' buildroot-external/configs/generic_x86_64_defconfig
+          printf '\nCONFIG_RTW89_8852BU=m\n' >> buildroot-external/board/pc/generic-x86-64/kernel.config
+      - name: Compile using official HAOS builder
+        working-directory: haos
+        shell: bash
+        run: |
+          set -euo pipefail
+          scripts/enter.sh bash -c 'make generic_x86_64-config && make linux'
+      - name: Collect modules and verify metadata
+        working-directory: haos
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/driver-output"
+          out="$GITHUB_WORKSPACE/driver-output"
+          find output/build -type f -path '*/drivers/net/wireless/realtek/rtw89/rtw89*.ko' -exec cp {} "$out/" \;
+          test -s "$out/rtw89_8852bu.ko"
+          test -s "$out/rtw89_usb.ko"
+          git rev-parse HEAD > "$out/source-commit.txt"
+          git submodule status >> "$out/source-commit.txt"
+          git diff > "$out/config-change.patch"
+          kconfig=$(find output/build -type f -path '*/linux-*/.config' -print -quit)
+          test -n "$kconfig"
+          cp "$kconfig" "$out/kernel.config"
+          grep -Fx 'CONFIG_RTW89_8852BU=m' "$out/kernel.config"
+          cd "$out"
+          modinfo ./rtw89_8852bu.ko | tee driver-info.txt
+          modinfo -F vermagic ./rtw89_8852bu.ko | grep -E '^6\.18\.58-haos( |$)'
+          modinfo -F alias ./rtw89_8852bu.ko | grep -i 'v0bdapb832'
+          for module in ./*.ko; do
+            printf '\n--- %s ---\n' "$module"
+            modinfo "$module"
+          done > all-modules-info.txt
+          sha256sum ./*.ko > SHA256SUMS
+      - name: Upload candidate modules (not an installer)
+        uses: actions/upload-artifact@v4
+        with:
+          name: haos-18.4-rtw89-candidate
+          path: driver-output/
+          if-no-files-found: error
+          retention-days: 7
